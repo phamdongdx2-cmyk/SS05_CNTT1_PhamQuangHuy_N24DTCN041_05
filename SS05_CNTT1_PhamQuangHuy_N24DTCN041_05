@@ -1,0 +1,214 @@
+ I. Mô tả ngắn gọn ý đồ thiết kế quy trình 3 bước
+
+Quy trình 3 bước được thiết kế theo tư duy tịnh tiến từ **Chiến lược vĩ mô $\rightarrow$ Giải pháp kiến trúc $\rightarrow$ Thực thi chi tiết**:
+
+1. **Bước 1 (Tư vấn thuật toán):** Sử dụng kỹ thuật *Multiple Options & Trade-offs* nhằm có cái nhìn toàn cảnh về các thuật toán Rate Limiting phổ biến, từ đó làm cơ sở lựa chọn thuật toán phù hợp nhất với tính chất hệ thống SafePay (yêu cầu độ chính xác cao, chịu tải tốt).
+2. **Bước 2 (Giải pháp phân tán):** Áp dụng kỹ thuật *What-if Scenario* đưa ra bài toán thực tế khi scale-out hệ thống lên nhiều node (Cụm 3 máy chủ) để AI bộc lộ giải pháp đồng bộ trạng thái tập trung thông qua Redis thay vì local memory.
+3. **Bước 3 (Sinh mã nguồn tối ưu):** Kết hợp vai trò *Senior Developer* và tư duy *Chain-of-Thought (CoT)* để viết mã nguồn Java Spring Boot + Redis hoàn chỉnh, ép AI phải xử lý bẫy ngoại lệ phòng trường hợp Redis sập (Resilience Pattern - Fail-open/Fail-closed) để hệ thống tài chính không bị gián đoạn.
+
+---
+
+## II. Nội dung 3 Prompt & Minh chứng kết quả thực tế (Log Chat)
+
+---
+
+### BƯỚC 1: TƯ VẤN VÀ LỰA CHỌN THUẬT TOÁN
+
+#### 1. Nội dung Prompt Bước 1
+
+> **Prompt:** "Hãy đóng vai trò là một Chuyên gia Kiến trúc Hệ thống (System Architect). Tôi đang xây dựng một cổng API Gateway cho ứng dụng tài chính 'SafePay'. Quy tắc nghiệp vụ yêu cầu: Mỗi API Key chỉ được phép gửi tối đa 100 requests trong vòng 1 phút (HTTP 429 nếu vượt hạn mức). Hãy giới thiệu chi tiết ít nhất 2 thuật toán giới hạn tần suất phổ biến là **Token Bucket** và **Fixed Window Counter**. Hãy lập bảng so sánh ưu/nhược điểm của 2 thuật toán này trong ngữ cảnh ứng dụng Java và đưa ra khuyến nghị thuật toán nào tối ưu hơn cho hệ thống tài chính."
+
+#### 2. Log chat phản hồi từ AI (Bước 1)
+
+Chào bạn, với tư cách là Kiến trúc sư hệ thống, tôi xin đưa ra phân tích chi tiết về 2 thuật toán Rate Limiting để áp dụng cho SafePay:
+
+##### Phân tích thuật toán
+
+* **Fixed Window Counter (Cửa sổ cố định):** Chia thời gian thành các block cố định (ví dụ từ phút 1:00 đến 2:00). Mỗi API Key có một biến đếm tăng dần. Reset về 0 khi sang block mới.
+* **Token Bucket (Thùng chứa Token):** Một thùng chứa tối đa $N$ token. Định kỳ sau mỗi khoảng thời gian, hệ thống tự động nạp thêm $K$ token vào thùng. Mỗi request đến sẽ tiêu thụ 1 token. Nếu thùng rỗng, request bị từ chối.
+
+##### Bảng so sánh Trade-offs
+
+| Tiêu chí | Fixed Window Counter | Token Bucket |
+| --- | --- | --- |
+| **Độ phức tạp thuật toán** | Cực kỳ đơn giản, dễ code. | Phức tạp hơn do cần quản lý luồng nạp token theo thời gian. |
+| **Chi phí bộ nhớ (RAM)** | Thấp, chỉ cần lưu 1 biến đếm đi kèm với mốc thời gian. | Thấp đến trung bình (Lưu số lượng token hiện tại và timestamp cuối). |
+| **Xử lý hiện tượng Spike Traffic (Đỉnh tải)** | **Kém.** Dễ bị hiện tượng "Bursting" ở ranh giới giao thoa giữa 2 cửa sổ (Ví dụ: Nhận 100 req ở giây thứ 59 và 100 req ở giây thứ 61 $\rightarrow$ chịu 200 req trong 2 giây). | **Tốt.** Cho phép xử lý đột biến tải bằng đúng dung lượng tối đa của thùng ($N$), sau đó điều hòa lưu lượng đều đặn. |
+
+##### Khuyến nghị cho SafePay
+
+> Đối với ứng dụng tài chính như **SafePay**, tính ổn định và khả năng chống chịu Spike Traffic để bảo vệ hệ thống Core-banking phía sau là tối thượng. Do đó, **Token Bucket** (hoặc biến thể cải tiến Leaky Bucket) là sự lựa chọn tối ưu vượt trội so với Fixed Window Counter nhằm triệt tiêu hoàn toàn lỗ hổng Bursting ở ranh giới thời gian.
+
+---
+
+### BƯỚC 2: PHÂN TÍCH KỊCH BẢN GIẢ ĐỊNH (WHAT-IF DISTRIBUTED SCENARIO)
+
+#### 1. Nội dung Prompt Bước 2
+
+> **Prompt:** "Giả định hệ thống SafePay hiện tại được triển khai trên một cụm gồm 3 máy chủ chạy song song (Distributed System) đứng sau một Load Balancer. Nếu chúng ta lưu trữ biến đếm/token của thuật toán trên trong bộ nhớ cục bộ (Local Memory như ConcurrentHashMap của Java) thì hệ thống sẽ gặp sai lệch nghiêm trọng như thế nào? Hãy phân tích kịch bản này và đề xuất giải pháp sử dụng Redis làm kho lưu trữ tập trung để giải quyết bài toán đồng bộ trạng thái giữa 3 node."
+
+#### 2. Log chat phản hồi từ AI (Bước 2)
+
+##### Phân tích rủi ro khi dùng Local Memory (What-if)
+
+Nếu chạy cụm 3 máy chủ (Node A, Node B, Node C) mà lưu dữ liệu bằng `ConcurrentHashMap` trong RAM của từng node, hệ thống sẽ gánh chịu hậu quả:
+
+* **Lọt lưới API (Rate Limit Bypass):** Load Balancer phân phối đều theo cơ chế Round-robin. Một hacker sử dụng 1 API Key có thể gửi tối đa 100 requests vào Node A, 100 requests vào Node B, và 100 requests vào Node C trong cùng 1 phút. Tổng cộng kẻ tấn công đã vượt rào lên **300 requests/phút**, vi phạm nghiêm trọng quy tắc nghiệp vụ 100 requests/phút của SafePay.
+* **Thiếu nhất quán dữ liệu:** Trạng thái giới hạn không được đồng bộ, khiến trải nghiệm người dùng phụ thuộc vào việc họ bị điều hướng đến Node nào.
+
+##### Giải pháp kiến trúc tập trung với Redis
+
+Để xử lý triệt để, ta tách phần lưu trữ trạng thái Rate Limiter ra khỏi Server ứng dụng và đưa vào **Redis Cluster** đóng vai trò Centralized Cache:
+
+```
+[User Request] ---> [Load Balancer]
+                         |
+           +-------------+-------------+
+           |             |             |
+       [Node A]      [Node B]      [Node C]
+           |             |             |
+           +-------------+-------------+
+                         |
+               [Centralized REDIS]
+         (Lưu trữ dữ liệu Token/Counter)
+
+```
+
+Khi có request đến bất kỳ Node nào, Node đó sẽ gửi một truy vấn nguyên tử (Atomic operation) xuống Redis để kiểm tra số dư token/biến đếm của API Key đó. Nhờ Redis xử lý đơn luồng (Single-threaded) đối với các lệnh hoặc dùng Lua Script, tính toàn vẹn và đồng nhất của dữ liệu được đảm bảo tuyệt đối trên toàn hệ thống.
+
+---
+
+### BƯỚC 3: THIẾT KẾ PROMPT SINH MÃ NGUỒN CoT (CODE GENERATION WITH CoT)
+
+#### 1. Nội dung Prompt Bước 3
+
+> **Prompt:** "Hãy đóng vai trò là một Senior Backend Developer kiêm Chuyên gia Bảo mật hệ thống. Hãy áp dụng kỹ thuật suy luận từng bước (Chain-of-Thought) để viết một Class Service hoặc Interceptor bằng Java Spring Boot sử dụng Spring Data Redis để triển khai Rate Limiter phân tán theo thuật toán **Fixed Window Counter** (để tối ưu hóa hiệu năng lệnh INCR/EXPIRE của Redis) cho bài toán 100 requests/1 phút của SafePay.
+> **Ràng buộc đặc biệt:**
+> 1. Sử dụng `@Slf4j` để ghi log tường minh thông tin API Key và trạng thái limit.
+> 2. Phải xử lý bẫy ngoại lệ: Nếu Redis đột ngột sập (Connection Timeout, Down hạ tầng), hệ thống không được crash mà phải áp dụng cơ chế **Fallback (Fail-Open)** - cho phép request đi qua để không làm gián đoạn trải nghiệm thanh toán của khách hàng, nhưng phải log cảnh báo mức ERROR để đội vận hành ứng cứu lập tức."
+> 
+> 
+
+#### 2. Log chat phản hồi từ AI (Bước 3)
+
+Để triển khai mã nguồn này một cách chính xác, tôi sẽ suy luận và thực thi theo các bước (CoT) sau:
+
+* *Bước 1: Thiết kế Key trên Redis.* Định dạng: `rate:limit:<API_KEY>:<MINUTE_TIMESTAMP>`.
+* *Bước 2: Xử lý logic tăng số.* Dùng lệnh nguyên tử `INCR`. Nếu kết quả trả về bằng 1 (Key mới khởi tạo), ta đặt `EXPIRE` cho key đó là 60 giây.
+* *Bước 3: Đóng gói logic trong khối `try-catch`.* Bắt toàn bộ các exception liên quan tới Redis (như `RedisConnectionFailureException`) để thực hiện cơ chế Fallback an toàn.
+
+##### Mã nguồn Java Spring Boot triển khai Rate Limiter
+
+```java
+package com.safepay.gateway.limiter;
+
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.redis.RedisConnectionFailureException;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.stereotype.Service;
+
+import java.time.Instant;
+import java.util.concurrent.TimeUnit;
+
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class DistributedRateLimiter {
+
+    private final StringRedisTemplate redisTemplate;
+
+    private static final int MAX_REQUESTS_PER_MINUTE = 100;
+    private static final long WINDOW_SIZE_SECONDS = 60;
+
+    /**
+     * Kiểm tra xem API Key có được phép tiếp tục truy cập hay không
+     * @param apiKey Khóa định danh của client
+     * @return true nếu hợp lệ (được đi qua), false nếu bị chặn (HTTP 429)
+     */
+    public boolean isAllowed(String apiKey) {
+        // Bước 1: Xác định thời gian hiện tại theo block phút để làm postfix cho Key
+        long currentMinute = Instant.now().getEpochSecond() / WINDOW_SIZE_SECONDS;
+        String redisKey = "rate:limit:" + apiKey + ":" + currentMinute;
+
+        try {
+            // Bước 2: Thực hiện tăng giá trị counter một cách nguyên tử (Atomic) trên Redis
+            Long currentCount = redisTemplate.opsForValue().increment(redisKey);
+
+            log.debug("API Key: {} | Current Count: {}", apiKey, currentCount);
+
+            if (currentCount != null && currentCount == 1) {
+                // Nếu đây là request đầu tiên trong block phút này, set TTL cho key là 60 giây
+                redisTemplate.expire(redisKey, WINDOW_SIZE_SECONDS, TimeUnit.SECONDS);
+            }
+
+            // Bước 3: Kiểm tra nếu vượt quá giới hạn hạn mức
+            if (currentCount != null && currentCount > MAX_REQUESTS_PER_MINUTE) {
+                log.warn("[RATE LIMIT EXCEEDED] API Key [{}] đã vượt quá giới hạn. Đạt mức: {}/{} req/min", 
+                        apiKey, currentCount, MAX_REQUESTS_PER_MINUTE);
+                return false; // Trả về false -> Hệ thống sẽ phản hồi HTTP 429
+            }
+
+            return true; // Hợp lệ, cho phép đi tiếp
+
+        } catch (RedisConnectionFailureException | org.springframework.data.redis.RedisSystemException e) {
+            // RÀNG BUỘC: Xử lý bẫy ngoại lệ khi Redis sập đột ngột
+            log.error("[CRITICAL ERROR] Hệ thống Redis bị sập hoặc mất kết nối! Đang kích hoạt cơ chế Fallback (Fail-Open) để bảo vệ luồng thanh toán của SafePay. Lỗi chi tiết: {}", 
+                    e.getMessage(), e);
+            
+            // Cơ chế Fail-Open: Chấp nhận rủi ro bị overload nhưng bảo vệ trải nghiệm khách hàng thanh toán
+            return true; 
+            
+        } catch (Exception e) {
+            log.error("[UNKNOWN ERROR] Lỗi không xác định trong bộ Rate Limiter: {}", e.getMessage());
+            return true; // Fallback an toàn
+        }
+    }
+}
+
+```
+
+##### Tích hợp vào API Gateway Handler / Interceptor (Minh họa cách dùng)
+
+```java
+package com.safepay.gateway.interceptor;
+
+import com.safepay.gateway.limiter.DistributedRateLimiter;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Component;
+import org.springframework.web.servlet.HandlerInterceptor;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+
+@Component
+@RequiredArgsConstructor
+public class RateLimitInterceptor implements HandlerInterceptor {
+
+    private final DistributedRateLimiter rateLimiter;
+
+    @Override
+    public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) throws Exception {
+        String apiKey = request.getHeader("X-SafePay-API-Key");
+
+        if (apiKey == null || apiKey.isEmpty()) {
+            response.setStatus(HttpServletResponse.SC_BAD_REQUEST);
+            response.getWriter().write("Missing API Key");
+            return false;
+        }
+
+        // Gọi sang Service Rate Limiter phân tán
+        boolean allowed = rateLimiter.isAllowed(apiKey);
+
+        if (!allowed) {
+            // Trả về mã lỗi HTTP 429 theo đúng quy tắc nghiệp vụ đề bài đưa ra
+            response.setStatus(429); // Too Many Requests
+            response.setContentType("application/json");
+            response.getWriter().write("{\"error\": \"Too Many Requests\", \"message\": \"Hạn mức của bạn là 100 requests/phút. Vui lòng thử lại sau.\"}");
+            return false;
+        }
+
+        return true;
+    }
+}
+
+```
